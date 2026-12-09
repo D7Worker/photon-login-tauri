@@ -4,7 +4,7 @@ set -euo pipefail
 export PATH="/opt/homebrew/bin:$PATH"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="PhotonLogin"
-VERSION="0.1.0"
+VERSION="0.1.1"
 DIST_DIR="$ROOT/dist"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 DMG_PATH="$DIST_DIR/${APP_NAME}_${VERSION}_macos_arm64.dmg"

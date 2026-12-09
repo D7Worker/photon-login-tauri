@@ -8,11 +8,14 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
+
+static LOGIN_WIN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const PKG_PHOTON: &str = "com.interdime.photon";
 const PREFS_REL: &str = "shared_prefs/com.interdime.photon.v2.playerprefs.xml";
@@ -134,6 +137,16 @@ const CAPTURE_INIT_JS: &str = r#"
         });
       };
     }
+  } catch (_) {}
+
+  // Keep OAuth popups (window.open / target="_blank") inside the same login WebView
+  try {
+    window.open = function(u) {
+      if (typeof u === "string" && (u.indexOf("http://") === 0 || u.indexOf("https://") === 0)) {
+        window.location.href = u;
+      }
+      return window;
+    };
   } catch (_) {}
 
   // Hook SPA history mutations & hash changes
@@ -358,8 +371,10 @@ async fn exchange_photon_oauth_code(code: &str, org_scoped_id: &str) -> Result<(
 }
 
 fn close_login_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("login-webview") {
-        let _ = w.close();
+    for (label, win) in app.webview_windows() {
+        if label == "login-webview" || label.starts_with("login-webview-") {
+            let _ = win.close();
+        }
     }
 }
 
@@ -566,10 +581,11 @@ fn find_adb_binary(app: &AppHandle) -> Result<PathBuf, String> {
     Err("未找到 adb 可执行文件，请安装 Android Platform-Tools 或使用内置 adb 的发行包".to_string())
 }
 
+// MUST be `async fn` so WebviewWindowBuilder::build() does not deadlock WebView2 COM init on Windows.
 #[tauri::command]
-fn open_login_webview(
+async fn open_login_webview(
     app: AppHandle,
-    state: State<Mutex<AppState>>,
+    state: State<'_, Mutex<AppState>>,
     mode: String,
     custom_url: Option<String>,
 ) -> Result<String, String> {
@@ -597,22 +613,32 @@ fn open_login_webview(
         guard.capturing = true;
     }
 
-    let desktop_ua = if cfg!(target_os = "macos") {
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
-    } else {
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
-    };
-
     let handled_flag = Arc::new(AtomicBool::new(false));
     let app_for_nav = app.clone();
     let handled_for_nav = handled_flag.clone();
+    let app_for_load = app.clone();
+    let win_label = format!("login-webview-{}", LOGIN_WIN_SEQ.fetch_add(1, Ordering::SeqCst));
 
-    let builder = WebviewWindowBuilder::new(&app, "login-webview", WebviewUrl::External(target_url.clone()))
+    #[allow(unused_mut)]
+    let mut builder = WebviewWindowBuilder::new(&app, &win_label, WebviewUrl::External(target_url.clone()))
         .title("登录窗口（登录完成后将自动捕获并关闭）")
         .inner_size(540.0, 760.0)
         .center()
-        .user_agent(desktop_ua)
         .initialization_script(CAPTURE_INIT_JS)
+        .on_page_load(move |_win, payload| {
+            let safe = sanitize_url_for_log(payload.url());
+            if payload.url().host_str() == Some(INTERNAL_CAPTURE_HOST) {
+                return;
+            }
+            match payload.event() {
+                PageLoadEvent::Started => {
+                    emit_event(&app_for_load, "navigating", format!("开始加载: {}", safe), None);
+                }
+                PageLoadEvent::Finished => {
+                    emit_event(&app_for_load, "navigating", format!("加载完成: {}", safe), None);
+                }
+            }
+        })
         .on_navigation(move |url| {
             // 1. Synthetic local handoff URL from injected JS -> cancel immediately before any DNS/network call
             if url.host_str() == Some(INTERNAL_CAPTURE_HOST) {
@@ -663,6 +689,14 @@ fn open_login_webview(
             true
         });
 
+    // Only set custom Safari UA on macOS; on Windows let WebView2 use its genuine Edge/Chromium UA
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.user_agent(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+        );
+    }
+
     let win = builder
         .build()
         .map_err(|e| format!("打开内嵌登录窗口失败: {}", e))?;
@@ -685,10 +719,11 @@ fn open_login_webview(
 }
 
 #[tauri::command]
-fn close_login_webview(app: AppHandle, state: State<Mutex<AppState>>) {
+async fn close_login_webview(app: AppHandle, state: State<'_, Mutex<AppState>>) -> Result<(), String> {
     close_login_window(&app);
     state.lock().unwrap().capturing = false;
     emit_event(&app, "closed", "已关闭登录窗口", None);
+    Ok(())
 }
 
 #[tauri::command]
@@ -707,46 +742,50 @@ fn clear_session(app: AppHandle, state: State<Mutex<AppState>>) {
 }
 
 #[tauri::command]
-fn list_adb_devices(app: AppHandle) -> Result<Vec<AdbDevice>, String> {
+async fn list_adb_devices(app: AppHandle) -> Result<Vec<AdbDevice>, String> {
     let adb = find_adb_binary(&app)?;
-    let out = adb_cmd(&adb)
-        .args(["devices", "-l"])
-        .output()
-        .map_err(|e| format!("执行 adb devices 失败: {}", e))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut devs = Vec::new();
-    for line in stdout.lines().skip(1) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('*') {
-            continue;
-        }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() < 2 || parts[1] != "device" {
-            continue;
-        }
-        let serial = parts[0].to_string();
-        let mut model = String::new();
-        let mut device = String::new();
-        for p in &parts[2..] {
-            if let Some(m) = p.strip_prefix("model:") {
-                model = m.to_string();
-            } else if let Some(d) = p.strip_prefix("device:") {
-                device = d.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = adb_cmd(&adb)
+            .args(["devices", "-l"])
+            .output()
+            .map_err(|e| format!("执行 adb devices 失败: {}", e))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut devs = Vec::new();
+        for line in stdout.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('*') {
+                continue;
             }
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if parts.len() < 2 || parts[1] != "device" {
+                continue;
+            }
+            let serial = parts[0].to_string();
+            let mut model = String::new();
+            let mut device = String::new();
+            for p in &parts[2..] {
+                if let Some(m) = p.strip_prefix("model:") {
+                    model = m.to_string();
+                } else if let Some(d) = p.strip_prefix("device:") {
+                    device = d.to_string();
+                }
+            }
+            let is_pico = model.contains("B3110")
+                || model.to_lowercase().contains("pico")
+                || device.contains("swan")
+                || serial.starts_with("PB");
+            devs.push(AdbDevice {
+                serial,
+                model,
+                device,
+                is_pico,
+            });
         }
-        let is_pico = model.contains("B3110")
-            || model.to_lowercase().contains("pico")
-            || device.contains("swan")
-            || serial.starts_with("PB");
-        devs.push(AdbDevice {
-            serial,
-            model,
-            device,
-            is_pico,
-        });
-    }
-    devs.sort_by_key(|d| !d.is_pico);
-    Ok(devs)
+        devs.sort_by_key(|d| !d.is_pico);
+        Ok(devs)
+    })
+    .await
+    .map_err(|e| format!("ADB 检测任务异常: {}", e))?
 }
 
 fn upsert_xml_string_entry(xml: &str, name: &str, encoded_val: &str) -> String {
@@ -777,9 +816,9 @@ fn upsert_xml_string_entry(xml: &str, name: &str, encoded_val: &str) -> String {
 }
 
 #[tauri::command]
-fn sync_session_to_pico(
+async fn sync_session_to_pico(
     app: AppHandle,
-    state: State<Mutex<AppState>>,
+    state: State<'_, Mutex<AppState>>,
     serial: String,
     launch_app: bool,
 ) -> Result<String, String> {
@@ -793,108 +832,113 @@ fn sync_session_to_pico(
     };
 
     let adb = find_adb_binary(&app)?;
+    let app_clone = app.clone();
 
-    // Verify run-as availability
-    let chk = adb_cmd(&adb)
-        .args(["-s", &serial, "shell", "run-as", PKG_PHOTON, "id"])
-        .output()
-        .map_err(|e| format!("ADB 执行失败: {}", e))?;
-    if !chk.status.success() {
-        return Err(format!(
-            "run-as {} 不可用（请确认设备已安装带 debuggable 的 Photon APK）",
-            PKG_PHOTON
-        ));
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        // Verify run-as availability
+        let chk = adb_cmd(&adb)
+            .args(["-s", &serial, "shell", "run-as", PKG_PHOTON, "id"])
+            .output()
+            .map_err(|e| format!("ADB 执行失败: {}", e))?;
+        if !chk.status.success() {
+            return Err(format!(
+                "run-as {} 不可用（请确认设备已安装带 debuggable 的 Photon APK）",
+                PKG_PHOTON
+            ));
+        }
 
-    let _ = adb_cmd(&adb)
-        .args(["-s", &serial, "shell", "am", "force-stop", PKG_PHOTON])
-        .output();
+        let _ = adb_cmd(&adb)
+            .args(["-s", &serial, "shell", "am", "force-stop", PKG_PHOTON])
+            .output();
 
-    // Read existing PlayerPrefs XML if present
-    let cur = adb_cmd(&adb)
-        .args(["-s", &serial, "shell", "run-as", PKG_PHOTON, "cat", PREFS_REL])
-        .output()
-        .map_err(|e| format!("读取设备 PlayerPrefs 失败: {}", e))?;
-    let mut xml = if cur.status.success() {
-        let s = String::from_utf8_lossy(&cur.stdout).trim().to_string();
-        if s.contains("<map") {
-            s
+        // Read existing PlayerPrefs XML if present
+        let cur = adb_cmd(&adb)
+            .args(["-s", &serial, "shell", "run-as", PKG_PHOTON, "cat", PREFS_REL])
+            .output()
+            .map_err(|e| format!("读取设备 PlayerPrefs 失败: {}", e))?;
+        let mut xml = if cur.status.success() {
+            let s = String::from_utf8_lossy(&cur.stdout).trim().to_string();
+            if s.contains("<map") {
+                s
+            } else {
+                "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n</map>\n".to_string()
+            }
         } else {
             "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n</map>\n".to_string()
+        };
+
+        if xml.contains("<map />") || xml.contains("<map/>") {
+            xml = xml
+                .replace("<map />", "<map>\n</map>")
+                .replace("<map/>", "<map>\n</map>");
         }
-    } else {
-        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n</map>\n".to_string()
-    };
 
-    if xml.contains("<map />") || xml.contains("<map/>") {
-        xml = xml
-            .replace("<map />", "<map>\n</map>")
-            .replace("<map/>", "<map>\n</map>");
-    }
+        let enc_access = urlencoding::encode(&access_token);
+        let enc_refresh = urlencoding::encode(&refresh_token);
+        xml = upsert_xml_string_entry(&xml, "accessToken", &enc_access);
+        xml = upsert_xml_string_entry(&xml, "refreshToken", &enc_refresh);
 
-    let enc_access = urlencoding::encode(&access_token);
-    let enc_refresh = urlencoding::encode(&refresh_token);
-    xml = upsert_xml_string_entry(&xml, "accessToken", &enc_access);
-    xml = upsert_xml_string_entry(&xml, "refreshToken", &enc_refresh);
+        let mkdir_status = adb_cmd(&adb)
+            .args(["-s", &serial, "shell", &format!("run-as {} mkdir -p shared_prefs", PKG_PHOTON)])
+            .status()
+            .map_err(|e| format!("创建 shared_prefs 目录失败: {}", e))?;
+        if !mkdir_status.success() {
+            return Err("创建 shared_prefs 目录失败".to_string());
+        }
 
-    let mkdir_status = adb_cmd(&adb)
-        .args(["-s", &serial, "shell", &format!("run-as {} mkdir -p shared_prefs", PKG_PHOTON)])
-        .status()
-        .map_err(|e| format!("创建 shared_prefs 目录失败: {}", e))?;
-    if !mkdir_status.success() {
-        return Err("创建 shared_prefs 目录失败".to_string());
-    }
-
-    let mut child = adb_cmd(&adb)
-        .args([
-            "-s",
-            &serial,
-            "shell",
-            &format!("run-as {} sh -c 'cat > {}'", PKG_PHOTON, PREFS_REL),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("写入 PlayerPrefs 进程启动失败: {}", e))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(xml.as_bytes())
-            .map_err(|e| format!("写入 PlayerPrefs 数据失败: {}", e))?;
-    }
-    let write_out = child
-        .wait_with_output()
-        .map_err(|e| format!("等待写入结果失败: {}", e))?;
-    if !write_out.status.success() {
-        return Err("写入 PlayerPrefs 失败".to_string());
-    }
-
-    if launch_app {
-        let _ = adb_cmd(&adb)
+        let mut child = adb_cmd(&adb)
             .args([
                 "-s",
                 &serial,
                 "shell",
-                "monkey",
-                "-p",
-                PKG_PHOTON,
-                "-c",
-                "android.intent.category.LAUNCHER",
-                "1",
+                &format!("run-as {} sh -c 'cat > {}'", PKG_PHOTON, PREFS_REL),
             ])
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-    }
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("写入 PlayerPrefs 进程启动失败: {}", e))?;
 
-    let msg = if launch_app {
-        format!("已同步会话到设备 {} 并启动 Photon", serial)
-    } else {
-        format!("已同步会话到设备 {}", serial)
-    };
-    emit_event(&app, "synced", msg.clone(), None);
-    Ok(msg)
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(xml.as_bytes())
+                .map_err(|e| format!("写入 PlayerPrefs 数据失败: {}", e))?;
+        }
+        let write_out = child
+            .wait_with_output()
+            .map_err(|e| format!("等待写入结果失败: {}", e))?;
+        if !write_out.status.success() {
+            return Err("写入 PlayerPrefs 失败".to_string());
+        }
+
+        if launch_app {
+            let _ = adb_cmd(&adb)
+                .args([
+                    "-s",
+                    &serial,
+                    "shell",
+                    "monkey",
+                    "-p",
+                    PKG_PHOTON,
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "1",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+        }
+
+        let msg = if launch_app {
+            format!("已同步会话到设备 {} 并启动 Photon", serial)
+        } else {
+            format!("已同步会话到设备 {}", serial)
+        };
+        emit_event(&app_clone, "synced", msg.clone(), None);
+        Ok(msg)
+    })
+    .await
+    .map_err(|e| format!("写入头显任务异常: {}", e))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
