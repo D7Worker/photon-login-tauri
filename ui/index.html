@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Photon PC 登录捕获器</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <div class="logo">P</div>
+        <div>
+          <h1>Photon PC 登录捕获器</h1>
+          <p class="sub">Tauri v2 内嵌 WebView 自动拦截 · 内存托管不落盘 · ADB 直写头显</p>
+        </div>
+      </div>
+      <span id="statusBadge" class="badge idle">待机</span>
+    </header>
+
+    <main class="grid">
+      <!-- Card 1: WebView Capture -->
+      <section class="card">
+        <div class="card-title">1. 内嵌 WebView 登录捕获</div>
+        <div class="mode-list">
+          <label class="mode-item">
+            <input type="radio" name="mode" value="meta_oauth" checked />
+            <div>
+              <strong>Meta OAuth 回调模式（推荐）</strong>
+              <span>打开官方 Meta 登录页，自动拦截 complete 回调并换取会话</span>
+            </div>
+          </label>
+          <label class="mode-item">
+            <input type="radio" name="mode" value="web_portal" />
+            <div>
+              <strong>Photon 官网模式（兜底）</strong>
+              <span>打开 photon-xr.com，自动监听 localStorage 与登录响应 JSON</span>
+            </div>
+          </label>
+          <label class="mode-item">
+            <input type="radio" name="mode" value="custom" />
+            <div>
+              <strong>自定义入口 URL</strong>
+              <span>用于测试其他 OAuth/网页登录回调捕获</span>
+            </div>
+          </label>
+        </div>
+
+        <div id="customUrlRow" class="field hidden">
+          <input id="customUrlInput" type="url" placeholder="https://example.com/login" />
+        </div>
+
+        <div class="actions">
+          <button id="btnOpenLogin" class="btn primary">打开内嵌登录窗口</button>
+          <button id="btnCloseLogin" class="btn ghost">关闭登录窗</button>
+        </div>
+      </section>
+
+      <!-- Card 2: Capture Result + ADB Sync -->
+      <section class="card">
+        <div class="card-title">2. 会话状态与 PICO 同步</div>
+
+        <div id="sessionBox" class="session-box empty">
+          <div class="session-row">
+            <span class="k">捕获状态</span>
+            <span id="sessStatus" class="v">尚未捕获</span>
+          </div>
+          <div class="session-row">
+            <span class="k">捕获通道</span>
+            <span id="sessSource" class="v">-</span>
+          </div>
+          <div class="session-row">
+            <span class="k">会话摘要</span>
+            <span id="sessDigest" class="v">仅驻留进程内存（脱敏显示）</span>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="device-header">
+          <span>ADB 头显设备</span>
+          <button id="btnRefreshDevices" class="btn tiny">刷新设备</button>
+        </div>
+        <select id="deviceSelect" class="select">
+          <option value="">正在检测 ADB 设备...</option>
+        </select>
+
+        <label class="check-row">
+          <input id="chkAutoSync" type="checkbox" checked />
+          <span>捕获成功后自动写入当前选中头显</span>
+        </label>
+        <label class="check-row">
+          <input id="chkLaunchApp" type="checkbox" checked />
+          <span>写入后自动拉起头显上的 Photon</span>
+        </label>
+
+        <div class="actions">
+          <button id="btnSyncDevice" class="btn success" disabled>写入头显</button>
+          <button id="btnClearSession" class="btn danger-ghost" disabled>清空内存会话</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- Live Event Timeline -->
+    <section class="card log-card">
+      <div class="log-head">
+        <div class="card-title" style="margin:0;">实时捕获日志（所有凭据字段已自动脱敏）</div>
+        <button id="btnClearLogs" class="btn tiny">清空日志</button>
+      </div>
+      <div id="logList" class="log-list"></div>
+    </section>
+  </div>
+
+  <script src="main.js"></script>
+</body>
+</html>

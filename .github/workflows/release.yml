@@ -1,0 +1,94 @@
+name: Release Windows & macOS Installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: "--target x86_64-pc-windows-msvc"
+            adb_os: windows
+          - platform: macos-latest
+            args: "--target aarch64-apple-darwin"
+            adb_os: darwin
+          - platform: macos-latest
+            args: "--target x86_64-apple-darwin"
+            adb_os: darwin
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Download & bundle official Android Platform-Tools ADB (Windows)
+        if: matrix.adb_os == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "src-tauri/resources" | Out-Null
+          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile "pt.zip"
+          Expand-Archive -Path "pt.zip" -DestinationPath "pt_out" -Force
+          Copy-Item "pt_out/platform-tools/adb.exe" "src-tauri/resources/adb.exe"
+          Copy-Item "pt_out/platform-tools/AdbWinApi.dll" "src-tauri/resources/AdbWinApi.dll"
+          Copy-Item "pt_out/platform-tools/AdbWinUsbApi.dll" "src-tauri/resources/AdbWinUsbApi.dll"
+          Remove-Item -Recurse -Force "pt.zip", "pt_out"
+
+      - name: Download & bundle official Android Platform-Tools ADB (macOS)
+        if: matrix.adb_os == 'darwin'
+        shell: bash
+        run: |
+          mkdir -p src-tauri/resources
+          curl -fsSL "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip" -o pt.zip
+          unzip -q pt.zip -d pt_out
+          cp pt_out/platform-tools/adb src-tauri/resources/adb
+          chmod +x src-tauri/resources/adb
+          rm -rf pt.zip pt_out
+
+      - name: Install Tauri CLI
+        run: npm install
+
+      - name: Build Tauri bundles & upload to GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseName: "PhotonLogin ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          releaseBody: |
+            ## Photon PC 登录捕获器（内置 ADB，开箱即用）
+            - **Windows**：下载 `*_x64-setup.exe`（推荐）或 `*.msi` 安装运行
+            - **macOS (Apple Silicon)**：下载 `*_aarch64.dmg`；Intel Mac 下载 `*_x64.dmg`
+            > macOS 首次打开若提示未公证，右键点击 App 选择「打开」，或在终端执行：`xattr -cr /Applications/PhotonLogin.app`
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

@@ -1,0 +1,14 @@
+{
+  "name": "photon-login-tauri",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PC desktop OAuth/WebView login capture and PICO ADB sync tool",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0"
+  }
+}

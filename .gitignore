@@ -1,0 +1,9 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+# Official ADB binaries are auto-downloaded during CI release build (or copied locally)
+src-tauri/resources/adb
+src-tauri/resources/adb.exe
+src-tauri/resources/*.dll
+.DS_Store
