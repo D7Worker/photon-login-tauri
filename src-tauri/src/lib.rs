@@ -953,8 +953,18 @@ pub fn run() {
             list_adb_devices,
             sync_session_to_pico,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            #[cfg(windows)]
+            if let tauri::RunEvent::Exit = event {
+                if let Ok(adb) = find_adb_binary(app_handle) {
+                    let _ = adb_cmd(&adb).arg("kill-server").output();
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = (app_handle, event);
+        });
 }
 
 #[cfg(test)]

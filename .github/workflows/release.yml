@@ -61,6 +61,7 @@ jobs:
           Copy-Item "pt_out/platform-tools/adb.exe" "src-tauri/resources/adb.exe"
           Copy-Item "pt_out/platform-tools/AdbWinApi.dll" "src-tauri/resources/AdbWinApi.dll"
           Copy-Item "pt_out/platform-tools/AdbWinUsbApi.dll" "src-tauri/resources/AdbWinUsbApi.dll"
+          Remove-Item -Force -ErrorAction SilentlyContinue "src-tauri/resources/.gitkeep"
           Remove-Item -Recurse -Force "pt.zip", "pt_out"
 
       - name: Download & bundle official Android Platform-Tools ADB (macOS)
@@ -72,6 +73,7 @@ jobs:
           unzip -q pt.zip -d pt_out
           cp pt_out/platform-tools/adb src-tauri/resources/adb
           chmod +x src-tauri/resources/adb
+          rm -f src-tauri/resources/.gitkeep
           rm -rf pt.zip pt_out
 
       - name: Install Tauri CLI
