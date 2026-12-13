@@ -87,10 +87,19 @@ jobs:
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           releaseName: "PhotonLogin ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           releaseBody: |
-            ## Photon PC 登录捕获器（内置 ADB，开箱即用）
+            ## PhotonLogin（内置 ADB，开箱即用）
             - **Windows**：下载 `*_x64-setup.exe`（推荐）或 `*.msi` 安装运行
             - **macOS (Apple Silicon)**：下载 `*_aarch64.dmg`；Intel Mac 下载 `*_x64.dmg`
-            > macOS 首次打开若提示未公证，右键点击 App 选择「打开」，或在终端执行：`xattr -cr /Applications/PhotonLogin.app`
+
+            ### 快速上手（4 步）
+            1. **头显开 USB 调试**：PICO「设置 → 通用 → 关于」连点软件版本号 7 次 →「开发者」开 USB 调试 → 插线并在头显点击「始终允许」。
+            2. **自动检测 / 装 Photon**：打开软件点「刷新设备」，未装 Photon 或未开 debuggable 时按弹窗选本地 `.apk` 一键覆盖安装。
+            3. **内嵌登录捕获**：确认电脑代理可访问 `photon-xr.com` 与 Meta，点「打开内嵌登录窗口」完成登录（可选勾选「保存登录信息到本机电脑」下次免重登）。
+            4. **自动写入启动**：登录完成后自动写入头显并拉起 Photon，直接戴上头显使用。
+
+            详细图文说明与常见问题排错见仓库主页：[README.md](https://github.com/D7Worker/photon-login-tauri#readme)
+
+            > macOS 首次打开若提示未公证，右键点击 App 选择「打开」，或在终端执行：`xattr -cr /Applications/PhotonLogin.app`；Windows SmartScreen 点「更多信息 → 仍要运行」。
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

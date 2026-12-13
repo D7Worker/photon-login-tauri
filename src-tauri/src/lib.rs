@@ -3,16 +3,20 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_dialog::DialogExt;
 use url::Url;
 
 static LOGIN_WIN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -183,7 +187,7 @@ const CAPTURE_INIT_JS: &str = r#"
 })();
 "#;
 
-#[derive(Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct CapturedSession {
     access_token: String,
     refresh_token: String,
@@ -191,11 +195,18 @@ struct CapturedSession {
     captured_at: u64,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+struct LocalSettings {
+    save_to_disk: bool,
+}
+
 #[derive(Default)]
 struct AppState {
     expected_state: Option<String>,
     session: Option<CapturedSession>,
     capturing: bool,
+    save_to_disk: bool,
+    saved_on_disk: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -205,6 +216,25 @@ struct SessionSummary {
     access_len: usize,
     refresh_len: usize,
     captured_at: u64,
+    save_to_disk: bool,
+    saved_on_disk: bool,
+    saved_dir: String,
+}
+
+#[derive(Serialize, Clone)]
+struct PhotonAppStatus {
+    installed: bool,
+    debuggable: bool,
+    version_name: String,
+    detail: String,
+}
+
+#[derive(Serialize, Clone)]
+struct ApkInstallResult {
+    cancelled: bool,
+    apk_name: String,
+    message: String,
+    photon_status: Option<PhotonAppStatus>,
 }
 
 #[derive(Serialize, Clone)]
@@ -243,14 +273,93 @@ fn generate_oauth_state() -> String {
     URL_SAFE_NO_PAD.encode(buf)
 }
 
-fn summarize_session(sess: &Option<CapturedSession>) -> SessionSummary {
-    match sess {
+fn data_dir_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_local_data_dir().ok()
+}
+
+fn saved_session_path(app: &AppHandle) -> Option<PathBuf> {
+    Some(data_dir_path(app)?.join("saved_session.json"))
+}
+
+fn settings_path(app: &AppHandle) -> Option<PathBuf> {
+    Some(data_dir_path(app)?.join("settings.json"))
+}
+
+fn write_private_file(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建本地数据目录失败: {}", e))?;
+    }
+    fs::write(path, bytes).map_err(|e| format!("写入本地文件失败: {}", e))?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn persist_settings(app: &AppHandle, save_to_disk: bool) {
+    if let Some(path) = settings_path(app) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&LocalSettings { save_to_disk }) {
+            let _ = write_private_file(&path, &bytes);
+        }
+    }
+}
+
+fn persist_session_to_disk(app: &AppHandle, sess: &CapturedSession) -> Result<(), String> {
+    let path = saved_session_path(app).ok_or_else(|| "无法获取本机应用数据目录".to_string())?;
+    let bytes = serde_json::to_vec_pretty(sess).map_err(|e| format!("序列化会话失败: {}", e))?;
+    write_private_file(&path, &bytes)
+}
+
+fn remove_saved_session_file(app: &AppHandle) {
+    if let Some(path) = saved_session_path(app) {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn load_persisted_state(app: &AppHandle) {
+    let mut save_pref = false;
+    if let Some(sp) = settings_path(app) {
+        if let Ok(raw) = fs::read_to_string(&sp) {
+            if let Ok(cfg) = serde_json::from_str::<LocalSettings>(&raw) {
+                save_pref = cfg.save_to_disk;
+            }
+        }
+    }
+    let mut loaded_sess: Option<CapturedSession> = None;
+    if let Some(path) = saved_session_path(app) {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(sess) = serde_json::from_str::<CapturedSession>(&raw) {
+                if !sess.access_token.is_empty() && !sess.refresh_token.is_empty() {
+                    loaded_sess = Some(sess);
+                    save_pref = true;
+                }
+            }
+        }
+    }
+    let st = app.state::<Mutex<AppState>>();
+    let mut guard = st.lock().unwrap();
+    guard.save_to_disk = save_pref;
+    guard.saved_on_disk = loaded_sess.is_some();
+    guard.session = loaded_sess;
+}
+
+fn summarize_state(app: &AppHandle, guard: &AppState) -> SessionSummary {
+    let saved_dir = data_dir_path(app)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    match &guard.session {
         Some(s) => SessionSummary {
             has_session: true,
             source: s.source.clone(),
             access_len: s.access_token.len(),
             refresh_len: s.refresh_token.len(),
             captured_at: s.captured_at,
+            save_to_disk: guard.save_to_disk,
+            saved_on_disk: guard.saved_on_disk,
+            saved_dir,
         },
         None => SessionSummary {
             has_session: false,
@@ -258,6 +367,9 @@ fn summarize_session(sess: &Option<CapturedSession>) -> SessionSummary {
             access_len: 0,
             refresh_len: 0,
             captured_at: 0,
+            save_to_disk: guard.save_to_disk,
+            saved_on_disk: guard.saved_on_disk,
+            saved_dir,
         },
     }
 }
@@ -379,25 +491,44 @@ fn close_login_window(app: &AppHandle) {
 }
 
 fn finalize_captured_tokens(app: &AppHandle, access: String, refresh: String, source: String) {
+    let sess = CapturedSession {
+        access_token: access,
+        refresh_token: refresh,
+        source: source.clone(),
+        captured_at: now_epoch_secs(),
+    };
+    let should_save = {
+        let state = app.state::<Mutex<AppState>>();
+        let v = state.lock().unwrap().save_to_disk;
+        v
+    };
+    let mut saved_ok = false;
+    let mut save_err: Option<String> = None;
+    if should_save {
+        match persist_session_to_disk(app, &sess) {
+            Ok(()) => saved_ok = true,
+            Err(e) => save_err = Some(e),
+        }
+    }
     let summary = {
         let state = app.state::<Mutex<AppState>>();
         let mut guard = state.lock().unwrap();
         guard.capturing = false;
-        guard.session = Some(CapturedSession {
-            access_token: access,
-            refresh_token: refresh,
-            source: source.clone(),
-            captured_at: now_epoch_secs(),
-        });
-        summarize_session(&guard.session)
+        guard.session = Some(sess);
+        if should_save {
+            guard.saved_on_disk = saved_ok;
+        }
+        summarize_state(app, &guard)
     };
     close_login_window(app);
-    emit_event(
-        app,
-        "captured",
-        format!("捕获成功（来源：{}），会话已保存在本机内存（未落盘，值已脱敏）", source),
-        Some(summary),
-    );
+    let msg = if let Some(err) = save_err {
+        format!("捕获成功（来源：{}），但保存到本机失败：{}", source, err)
+    } else if saved_ok {
+        format!("捕获成功（来源：{}），会话已保存到本机电脑（下次自动加载，日志已脱敏）", source)
+    } else {
+        format!("捕获成功（来源：{}），会话仅保存在本机内存（未落盘，值已脱敏）", source)
+    };
+    emit_event(app, "captured", msg, Some(summary));
 }
 
 fn process_callback_url_async(app: AppHandle, raw_url: String, source_label: String) {
@@ -727,18 +858,308 @@ async fn close_login_webview(app: AppHandle, state: State<'_, Mutex<AppState>>) 
 }
 
 #[tauri::command]
-fn get_session_summary(state: State<Mutex<AppState>>) -> SessionSummary {
+fn get_session_summary(app: AppHandle, state: State<Mutex<AppState>>) -> SessionSummary {
     let guard = state.lock().unwrap();
-    summarize_session(&guard.session)
+    summarize_state(&app, &guard)
+}
+
+fn extract_xml_string_entry(xml: &str, name: &str) -> Option<String> {
+    let tag_start = format!("<string name=\"{}\">", name);
+    let start_idx = xml.find(&tag_start)? + tag_start.len();
+    let end_rel = xml[start_idx..].find("</string>")?;
+    let raw = xml[start_idx..start_idx + end_rel].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = urlencoding::decode(raw).ok()?.into_owned();
+    let trimmed = decoded.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn read_session_from_device_sync(adb: &PathBuf, serial: &str) -> Option<CapturedSession> {
+    let cur = adb_cmd(adb)
+        .args(["-s", serial, "shell", "run-as", PKG_PHOTON, "cat", PREFS_REL])
+        .output()
+        .ok()?;
+    if !cur.status.success() {
+        return None;
+    }
+    let xml = String::from_utf8_lossy(&cur.stdout);
+    let access = extract_xml_string_entry(&xml, "accessToken")?;
+    let refresh = extract_xml_string_entry(&xml, "refreshToken")?;
+    Some(CapturedSession {
+        access_token: access,
+        refresh_token: refresh,
+        source: format!("从头显读取 ({})", serial),
+        captured_at: now_epoch_secs(),
+    })
 }
 
 #[tauri::command]
-fn clear_session(app: AppHandle, state: State<Mutex<AppState>>) {
-    let mut guard = state.lock().unwrap();
-    guard.session = None;
-    guard.expected_state = None;
-    guard.capturing = false;
-    emit_event(&app, "cleared", "已清空内存中的捕获会话", Some(summarize_session(&None)));
+async fn set_save_to_disk(
+    app: AppHandle,
+    state: State<'_, Mutex<AppState>>,
+    enabled: bool,
+    serial: Option<String>,
+) -> Result<SessionSummary, String> {
+    persist_settings(&app, enabled);
+    let sess_opt = {
+        let mut guard = state.lock().unwrap();
+        guard.save_to_disk = enabled;
+        guard.session.clone()
+    };
+
+    if enabled {
+        // 1. If session is already in memory, persist immediately
+        if let Some(sess) = sess_opt {
+            persist_session_to_disk(&app, &sess)?;
+            let summary = {
+                let mut guard = state.lock().unwrap();
+                guard.saved_on_disk = true;
+                summarize_state(&app, &guard)
+            };
+            emit_event(
+                &app,
+                "info",
+                "已开启本机保存，并立即将当前会话保存到电脑（仅本用户可读，值已脱敏）",
+                Some(summary.clone()),
+            );
+            return Ok(summary);
+        }
+
+        // 2. If memory is empty and a headset is connected with logged-in Photon, pull & save immediately
+        if let Some(ser) = serial.filter(|s| !s.trim().is_empty()) {
+            if let Ok(adb) = find_adb_binary(&app) {
+                let ser_bg = ser.clone();
+                let pulled = tauri::async_runtime::spawn_blocking(move || {
+                    read_session_from_device_sync(&adb, &ser_bg)
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(sess) = pulled {
+                    persist_session_to_disk(&app, &sess)?;
+                    let summary = {
+                        let mut guard = state.lock().unwrap();
+                        guard.session = Some(sess);
+                        guard.saved_on_disk = true;
+                        summarize_state(&app, &guard)
+                    };
+                    emit_event(
+                        &app,
+                        "captured",
+                        format!("已从头显 {} 读取现有 Photon 登录信息并保存到电脑（下次自动加载，值已脱敏）", ser),
+                        Some(summary.clone()),
+                    );
+                    return Ok(summary);
+                }
+            }
+        }
+
+        let summary = {
+            let guard = state.lock().unwrap();
+            summarize_state(&app, &guard)
+        };
+        emit_event(
+            &app,
+            "info",
+            "已开启本机保存（当前内存与头显均未检测到已有登录态，登录捕获成功后将自动保存到电脑）",
+            Some(summary.clone()),
+        );
+        Ok(summary)
+    } else {
+        remove_saved_session_file(&app);
+        let summary = {
+            let mut guard = state.lock().unwrap();
+            guard.saved_on_disk = false;
+            summarize_state(&app, &guard)
+        };
+        emit_event(
+            &app,
+            "info",
+            "已关闭本机保存并清理电脑上已保存的会话文件（内存会话保留至退出）",
+            Some(summary.clone()),
+        );
+        Ok(summary)
+    }
+}
+
+#[tauri::command]
+fn clear_session(app: AppHandle, state: State<Mutex<AppState>>, delete_saved: Option<bool>) {
+    let del_disk = delete_saved.unwrap_or(true);
+    if del_disk {
+        remove_saved_session_file(&app);
+    }
+    let summary = {
+        let mut guard = state.lock().unwrap();
+        guard.session = None;
+        guard.expected_state = None;
+        guard.capturing = false;
+        if del_disk {
+            guard.saved_on_disk = false;
+        }
+        summarize_state(&app, &guard)
+    };
+    let msg = if del_disk {
+        "已清空内存与电脑本地保存的会话"
+    } else {
+        "已清空内存中的捕获会话"
+    };
+    emit_event(&app, "cleared", msg, Some(summary));
+}
+
+fn check_photon_installed_sync(adb: &PathBuf, serial: &str) -> Result<PhotonAppStatus, String> {
+    let pm = adb_cmd(adb)
+        .args(["-s", serial, "shell", "pm", "path", PKG_PHOTON])
+        .output()
+        .map_err(|e| format!("检测 Photon 安装状态失败: {}", e))?;
+    let pm_out = String::from_utf8_lossy(&pm.stdout);
+    let installed = pm.status.success() && pm_out.contains("package:");
+    if !installed {
+        return Ok(PhotonAppStatus {
+            installed: false,
+            debuggable: false,
+            version_name: String::new(),
+            detail: "未检测到 Photon，请先安装适配版 APK".to_string(),
+        });
+    }
+
+    // Parse versionName from dumpsys package
+    let mut version_name = String::new();
+    if let Ok(dump) = adb_cmd(adb)
+        .args(["-s", serial, "shell", "dumpsys", "package", PKG_PHOTON])
+        .output()
+    {
+        let txt = String::from_utf8_lossy(&dump.stdout);
+        for line in txt.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("versionName=") {
+                version_name = rest.trim().to_string();
+                break;
+            }
+        }
+    }
+
+    // Check run-as debuggable support
+    let ra = adb_cmd(adb)
+        .args(["-s", serial, "shell", "run-as", PKG_PHOTON, "id"])
+        .output();
+    let debuggable = ra.map(|o| o.status.success()).unwrap_or(false);
+
+    let detail = if debuggable {
+        if version_name.is_empty() {
+            "已安装 Photon（支持写入登录）".to_string()
+        } else {
+            format!("已安装 Photon v{}（支持写入登录）", version_name)
+        }
+    } else if version_name.is_empty() {
+        "已安装 Photon，但未开启 debuggable（需覆盖安装适配版 APK）".to_string()
+    } else {
+        format!("已安装 Photon v{}，但未开启 debuggable（需覆盖安装适配版 APK）", version_name)
+    };
+
+    Ok(PhotonAppStatus {
+        installed: true,
+        debuggable,
+        version_name,
+        detail,
+    })
+}
+
+#[tauri::command]
+async fn check_photon_installed(app: AppHandle, serial: String) -> Result<PhotonAppStatus, String> {
+    let adb = find_adb_binary(&app)?;
+    tauri::async_runtime::spawn_blocking(move || check_photon_installed_sync(&adb, &serial))
+        .await
+        .map_err(|e| format!("检测 Photon 状态任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn pick_and_install_apk(app: AppHandle, serial: String) -> Result<ApkInstallResult, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("选择 Photon 安装包 (.apk)")
+        .add_filter("Android APK", &["apk"])
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+
+    let picked = rx
+        .await
+        .map_err(|_| "文件选择对话框意外中断".to_string())?;
+    let Some(file_path) = picked else {
+        return Ok(ApkInstallResult {
+            cancelled: true,
+            apk_name: String::new(),
+            message: "已取消选择 APK".to_string(),
+            photon_status: None,
+        });
+    };
+
+    let apk_path = file_path
+        .into_path()
+        .map_err(|e| format!("无效的文件路径: {}", e))?;
+    let apk_name = apk_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| apk_path.to_string_lossy().to_string());
+
+    let adb = find_adb_binary(&app)?;
+    emit_event(
+        &app,
+        "installing",
+        format!("正在通过 ADB 安装 {} 到设备 {}（覆盖安装，保留已有数据）...", apk_name, serial),
+        None,
+    );
+
+    let app_for_emit = app.clone();
+    let apk_name_ret = apk_name.clone();
+    let serial_clone = serial.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || -> Result<PhotonAppStatus, String> {
+        let out = adb_cmd(&adb)
+            .args([
+                "-s",
+                &serial_clone,
+                "install",
+                "-r",
+                "--no-incremental",
+                &apk_path.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("执行 adb install 失败: {}", e))?;
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !out.status.success() || !combined.contains("Success") {
+            let reason = combined
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .last()
+                .unwrap_or("未知安装错误");
+            return Err(format!("APK 安装失败: {}", reason));
+        }
+        check_photon_installed_sync(&adb, &serial_clone)
+    })
+    .await
+    .map_err(|e| format!("安装任务异常: {}", e))??;
+
+    let msg = format!("已成功安装 {} 到设备 {}（{}）", apk_name_ret, serial, status.detail);
+    emit_event(&app_for_emit, "installed", msg.clone(), None);
+    Ok(ApkInstallResult {
+        cancelled: false,
+        apk_name: apk_name_ret,
+        message: msg,
+        photon_status: Some(status),
+    })
 }
 
 #[tauri::command]
@@ -944,13 +1365,21 @@ async fn sync_session_to_pico(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(Mutex::new(AppState::default()))
+        .setup(|app| {
+            load_persisted_state(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             open_login_webview,
             close_login_webview,
             get_session_summary,
+            set_save_to_disk,
             clear_session,
             list_adb_devices,
+            check_photon_installed,
+            pick_and_install_apk,
             sync_session_to_pico,
         ])
         .build(tauri::generate_context!())
@@ -1003,10 +1432,12 @@ mod tests {
     #[test]
     fn test_upsert_xml_entry() {
         let base = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <string name=\"accessToken\">old</string>\n</map>\n";
-        let out = upsert_xml_string_entry(base, "accessToken", "newA");
-        let out = upsert_xml_string_entry(&out, "refreshToken", "newR");
-        assert!(out.contains("<string name=\"accessToken\">newA</string>"));
-        assert!(out.contains("<string name=\"refreshToken\">newR</string>"));
+        let out = upsert_xml_string_entry(base, "accessToken", "newA%2B1");
+        let out = upsert_xml_string_entry(&out, "refreshToken", "newR%2F2");
+        assert!(out.contains("<string name=\"accessToken\">newA%2B1</string>"));
+        assert!(out.contains("<string name=\"refreshToken\">newR%2F2</string>"));
         assert!(!out.contains(">old<"));
+        assert_eq!(extract_xml_string_entry(&out, "accessToken").as_deref(), Some("newA+1"));
+        assert_eq!(extract_xml_string_entry(&out, "refreshToken").as_deref(), Some("newR/2"));
     }
 }

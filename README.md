@@ -1,52 +1,83 @@
-# PhotonLogin (photon-login-tauri)
+# PhotonLogin — PICO 头显 Photon 登录同步工具
 
-面向 **PICO Space Pro** 等独立 VR 头显的跨平台桌面端（Windows / macOS）登录同步工具，基于 **Tauri v2** 构建。
+面向 **PICO Space Pro** 等独立 VR 头显的跨平台（Windows / macOS）一键登录工具，基于 **Tauri v2** 构建。
 
-通过内嵌 WebView 完成官方网页登录并自动拦截回调/会话，一键经内置 ADB 写入头显端 `com.interdime.photon` 私有存储，**零手动复制 URL、无需配置 ADB/Python/Node 环境、凭据不落盘**。
+**内置官方 ADB，开箱即用**：打开内嵌窗口登录 Meta 账号后自动抓取会话并写入头显，无需手动复制链接、无需安装 Python / Node / Android SDK。
 
-## 核心特性
+---
 
-- **内嵌 WebView 三通道自动捕获**
-  - **Meta OAuth 回调模式（默认）**：自动拦截 `/auth/android/complete` 回调参数并在后端完成会话换取。
-  - **Photon 官网兜底模式**：自动监听 `photon-xr.com` 登录后的 `localStorage` / `sessionStorage` 及登录响应 JSON。
-  - **自定义入口 URL**：支持自定义任意登录页地址测试回调捕获。
-- **内置 ADB，开箱即用**
-  - 发行版已打包官方 Android Platform-Tools（macOS `adb` / Windows `adb.exe` + DLL，Windows 端静默执行无黑框），用户无需单独安装 SDK。
-- **凭据安全隔离**
-  - 不向远端登录页暴露 Tauri IPC 权限；
-  - 捕获到的会话仅驻留本机进程内存，界面与日志自动脱敏，绝不写入本机磁盘。
-- **跨平台自动发布**
-  - 内置 GitHub Actions 流水线（[release.yml](.github/workflows/release.yml)），推 tag 自动产出 Windows（`.exe` / `.msi`）与 macOS（Apple Silicon / Intel `.dmg`）。
+## 新手图文步骤教程（4 步搞定）
 
-## 下载与使用
+### 准备工作
+- 一台 **Windows** 或 **macOS** 电脑（需可正常访问 `photon-xr.com` 与 Meta 登录页，国内网络请开启系统代理或 TUN 模式）。
+- 一根**支持数据传输**的 Type-C 数据线（部分纯充电线无法识别设备）。
+- 一份适配 PICO 的 Photon 安装包（`.apk`，如已安装可跳过）。
 
-前往右侧 **Releases** 页面下载对应系统的安装包：
-- **Windows**：`PhotonLogin_*_x64-setup.exe`（推荐）或 `.msi`
-- **macOS (Apple Silicon)**：`PhotonLogin_*_aarch64.dmg`
-- **macOS (Intel)**：`PhotonLogin_*_x64.dmg`
+---
 
-### 使用步骤
-1. 在 PICO 头显中开启「开发者模式 → USB 调试」并连接电脑（在头显内点击允许 USB 调试）。
-2. 确保头显已安装开启 `debuggable` 的 Photon 适配版 APK（如经 `PSPPort` 转换）。
-3. 打开 **PhotonLogin**，确认设备列表已识别 PICO 头显，点击 **「打开内嵌登录窗口」** 完成登录即可自动捕获并同步到头显。
+### 第 1 步：下载并打开软件
+前往本仓库右侧 **[Releases](https://github.com/D7Worker/photon-login-tauri/releases)** 页面下载对应版本：
+- **Windows 电脑**：下载 `PhotonLogin_*_x64-setup.exe` 双击安装。
+  > 若弹出 Windows SmartScreen 蓝色拦截提示，点击 **「更多信息」→「仍要运行」**。
+- **macOS (M 系列芯片)**：下载 `PhotonLogin_*_aarch64.dmg`；**Intel Mac** 下载 `PhotonLogin_*_x64.dmg`，拖入「应用程序」文件夹。
+  > 首次打开若提示「无法验证开发者 / 已损坏」，右键点击 `PhotonLogin.app` 选 **「打开」**，或在终端执行一次：
+  > ```bash
+  > xattr -cr /Applications/PhotonLogin.app
+  > ```
 
-> **首次打开提示**：
-> - **macOS**：如提示无法验证开发者，右键 App 选择「打开」，或在终端运行一次 `xattr -cr /Applications/PhotonLogin.app`。
-> - **Windows**：SmartScreen 提示时点击「更多信息 → 仍要运行」。
+---
 
-## 本地开发与打包
+### 第 2 步：PICO 头显开启「USB 调试」并连接电脑
+1. 戴上 PICO 头显，打开 **设置 → 通用 → 关于**。
+2. 连续点击 **「软件版本号」7 次**，直到提示已开启开发者模式。
+3. 返回 **设置 → 通用 → 开发者**，打开 **「USB 调试」** 开关。
+4. 用数据线将头显连接到电脑，**戴上头显**，在弹出的「允许 USB 调试吗？」窗口中勾选 **「一律允许使用这台计算机进行调试」** 并点击 **「确定」**。
 
-### 依赖
-- Rust（stable）
-- Node.js 20+（使用 `tauri build` 打包时需要）
+---
 
-### 本地编译 macOS DMG
-```bash
-bash scripts/build_macos_dmg.sh
-```
+### 第 3 步：检测并安装 Photon（如头显尚未安装）
+1. 打开电脑上的 **PhotonLogin**，点击右侧 **「刷新设备」**，确认下拉框出现你的 PICO 设备（带 `[PICO]` 标记）。
+2. 软件会**自动检测头显上的 Photon 状态**：
+   - **绿色（已安装 Photon vX.Y.Z · 支持写入登录）**：直接进入第 4 步。
+   - **红色（未检测到 Photon）** 或 **黄色（未开启 debuggable）**：软件会自动弹窗提示，点击 **「选择 APK 安装」** 选中电脑里的 Photon 适配版 `.apk` 文件即可一键安装（覆盖安装会保留原有数据）。
+   - 平时也可以随时点击设备栏右上角的 **「安装 APK」** 按钮进行安装或升级。
 
-### 触发 GitHub Actions 双端发版
-```bash
-git tag v0.1.0 && git push origin v0.1.0
-```
-或直接在 GitHub 仓库的 **Actions → Release Windows & macOS Installers → Run workflow** 手动触发。
+---
+
+### 第 4 步：一键网页登录并同步到头显
+1. 左侧保持默认选中 **「Meta OAuth 回调模式（推荐）」**。
+2. （可选）如果希望下次打开免重新登录，勾选 **「保存登录信息到本机电脑」**：
+   - 若当前已经登录过或头显里已有登录态，勾选后会**立即保存到本机**；
+   - 取消勾选或点击「清空会话」会立刻删除本机保存文件；默认不落盘。
+3. 点击 **「打开内嵌登录窗口」**，在弹出的窗口中输入你的 Meta 账号密码并完成验证。
+4. 登录成功后：
+   - 内嵌登录窗口会**自动关闭**；
+   - 主界面右侧状态变为 **「已捕获（就绪）」**；
+   - 若保持勾选「捕获成功后自动写入当前选中头显」与「写入后自动拉起 Photon」，软件会自动写入并启动头显上的 Photon——**直接戴上头显即可正常刷视频！**
+
+---
+
+## 常见问题排查（FAQ）
+
+| 现象 | 原因与解决方法 |
+|---|---|
+| 提示 **「未检测到已连接的 ADB 设备」** | 1. 确认已开启头显 USB 调试并在头显内点击「允许」；<br>2. 更换一根**支持数据传输**的 Type-C 线（不要用纯充电线）；<br>3. 拔插后点「刷新设备」。 |
+| 内嵌登录窗口 **白屏 / 一直转圈打不开** | 请确认已升级到 `v0.1.1+`，并检查电脑代理/加速器是否开启**系统代理或 TUN 模式**（保证浏览器能访问 `photon-xr.com` 与 `auth.meta.com`）。 |
+| Meta OAuth 模式登录完未自动关窗 | 切换到左侧 **「Photon 官网模式（兜底）」** 打开 `photon-xr.com` 登录，登录成功后同样会自动捕获会话。 |
+| 写入时提示 **「run-as 不可用 / 未开启 debuggable」** | 头显里装的是未开启调试的原版包，点击右上角 **「安装 APK」** 选择适配版 APK 覆盖安装即可。 |
+| 想切换另一个账号登录 | 点击右下角 **「清空会话」**，然后重新点击「打开内嵌登录窗口」登录新账号即可。 |
+| 隐私安全吗？会上传我的账号吗？ | 全程在你的电脑本地运行：内嵌网页不开放任何 Tauri 权限，捕获的令牌仅用于直写你的头显，日志和界面全程脱敏，默认不落盘；开启本机保存时也仅以当前用户只读权限（`0600`）存在你自己的电脑里。 |
+
+---
+
+## 开发者构建说明
+
+- **本地编译 macOS DMG**：
+  ```bash
+  bash scripts/build_macos_dmg.sh
+  ```
+- **GitHub Actions 双端发版（Windows `.exe`/`.msi` + macOS `.dmg`）**：
+  ```bash
+  git tag v0.2.0 && git push origin v0.2.0
+  ```
+  或在 GitHub 仓库的 **Actions → Release Windows & macOS Installers → Run workflow** 手动触发。

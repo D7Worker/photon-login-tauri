@@ -13,10 +13,13 @@
         <div class="logo">P</div>
         <div>
           <h1>Photon PC 登录捕获器</h1>
-          <p class="sub">Tauri v2 内嵌 WebView 自动拦截 · 内存托管不落盘 · ADB 直写头显</p>
+          <p class="sub">Tauri v2 内嵌 WebView 自动拦截 · Photon 检测与 APK 安装 · ADB 直写头显</p>
         </div>
       </div>
-      <span id="statusBadge" class="badge idle">待机</span>
+      <div class="header-right">
+        <button id="btnOpenHelp" class="btn ghost small">使用教程</button>
+        <span id="statusBadge" class="badge idle">待机</span>
+      </div>
     </header>
 
     <main class="grid">
@@ -51,13 +54,18 @@
           <input id="customUrlInput" type="url" placeholder="https://example.com/login" />
         </div>
 
+        <label class="check-row save-toggle">
+          <input id="chkSaveToDisk" type="checkbox" />
+          <span>保存登录信息到本机电脑（下次打开免重登，取消勾选即删除本地文件）</span>
+        </label>
+
         <div class="actions">
           <button id="btnOpenLogin" class="btn primary">打开内嵌登录窗口</button>
           <button id="btnCloseLogin" class="btn ghost">关闭登录窗</button>
         </div>
       </section>
 
-      <!-- Card 2: Capture Result + ADB Sync -->
+      <!-- Card 2: Capture Result + Photon Check + ADB Sync -->
       <section class="card">
         <div class="card-title">2. 会话状态与 PICO 同步</div>
 
@@ -71,8 +79,12 @@
             <span id="sessSource" class="v">-</span>
           </div>
           <div class="session-row">
+            <span class="k">存储位置</span>
+            <span id="sessStorage" class="v">仅驻留进程内存（未落盘）</span>
+          </div>
+          <div class="session-row">
             <span class="k">会话摘要</span>
-            <span id="sessDigest" class="v">仅驻留进程内存（脱敏显示）</span>
+            <span id="sessDigest" class="v">日志与界面全程脱敏</span>
           </div>
         </div>
 
@@ -80,11 +92,19 @@
 
         <div class="device-header">
           <span>ADB 头显设备</span>
-          <button id="btnRefreshDevices" class="btn tiny">刷新设备</button>
+          <div class="device-header-btns">
+            <button id="btnInstallApk" class="btn tiny accent" disabled>安装 APK</button>
+            <button id="btnRefreshDevices" class="btn tiny">刷新设备</button>
+          </div>
         </div>
         <select id="deviceSelect" class="select">
           <option value="">正在检测 ADB 设备...</option>
         </select>
+
+        <div id="photonStatusBox" class="photon-status neutral">
+          <span id="photonStatusDot" class="dot"></span>
+          <span id="photonStatusText" class="photon-text">连接头显后自动检测 Photon 安装状态</span>
+        </div>
 
         <label class="check-row">
           <input id="chkAutoSync" type="checkbox" checked />
@@ -97,7 +117,7 @@
 
         <div class="actions">
           <button id="btnSyncDevice" class="btn success" disabled>写入头显</button>
-          <button id="btnClearSession" class="btn danger-ghost" disabled>清空内存会话</button>
+          <button id="btnClearSession" class="btn danger-ghost" disabled>清空会话</button>
         </div>
       </section>
     </main>
@@ -110,6 +130,71 @@
       </div>
       <div id="logList" class="log-list"></div>
     </section>
+  </div>
+
+  <!-- Modal: Missing / Non-debuggable Photon APK prompt -->
+  <div id="apkModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="modal-title" id="apkModalTitle">未检测到 Photon 应用</div>
+      <p class="modal-desc" id="apkModalDesc">
+        当前已连接的头显设备未安装 Photon（com.interdime.photon）。是否立即选择电脑上的适配版 APK 文件安装到头显？
+      </p>
+      <div class="modal-actions">
+        <button id="btnModalCancel" class="btn ghost">稍后再说</button>
+        <button id="btnModalPickApk" class="btn primary">选择 APK 安装</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Beginner Step-by-Step Tutorial -->
+  <div id="helpModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <div class="modal-title">新手使用教程（4 步完成登录）</div>
+        <button id="btnHelpCloseX" class="btn tiny">关闭</button>
+      </div>
+      <div class="guide-body">
+        <div class="guide-step">
+          <div class="step-num">1</div>
+          <div>
+            <strong>头显开启「USB 调试」并连接电脑</strong>
+            <p>戴上 PICO 头显 → 打开「设置 → 通用 → 关于」→ 连续点击「软件版本号」7 次开启开发者模式 → 进入「开发者」打开 <b>USB 调试</b>。用支持数据传输的线连电脑，在头显弹窗中勾选并点击<b>「始终允许」</b>。</p>
+          </div>
+        </div>
+        <div class="guide-step">
+          <div class="step-num">2</div>
+          <div>
+            <strong>确认设备已识别，并安装 Photon 适配版</strong>
+            <p>点击右侧「刷新设备」，看到 PICO 设备后程序会自动检测 Photon。若提示<b>未检测到 Photon</b> 或 <b>未开启 debuggable</b>，按弹窗点「选择 APK 安装」选适配版 <code>.apk</code> 一键覆盖安装（不会清空已有数据）。</p>
+          </div>
+        </div>
+        <div class="guide-step">
+          <div class="step-num">3</div>
+          <div>
+            <strong>打开内嵌窗口完成 Meta 网页登录</strong>
+            <p>确认电脑网络能访问 <code>photon-xr.com</code> 与 Meta（国内请先开系统代理或 TUN 模式）。左侧保持默认「Meta OAuth 回调模式」，点<b>「打开内嵌登录窗口」</b>输入 Meta 账号登录；若该模式异常，可切换「Photon 官网模式（兜底）」。</p>
+          </div>
+        </div>
+        <div class="guide-step">
+          <div class="step-num">4</div>
+          <div>
+            <strong>自动捕获并写入头显，直接戴上使用</strong>
+            <p>登录成功后窗口会自动关闭，并自动把会话写入头显、拉起 Photon。如需下次免重登，勾选<b>「保存登录信息到本机电脑」</b>即可；取消勾选或点「清空会话」会立刻删除本机文件。</p>
+          </div>
+        </div>
+        <div class="guide-faq">
+          <strong>常见问题：</strong>
+          <ul>
+            <li><b>识别不到头显？</b>换一根支持数据传输的 Type-C 线，检查头显内是否已点「允许 USB 调试」。</li>
+            <li><b>内嵌窗口一直加载/打不开？</b>检查电脑代理是否已开启系统代理或 TUN 模式。</li>
+            <li><b>如何切换账号？</b>点「清空会话」后再重新打开内嵌窗口登录新账号即可。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button id="btnHelpDone" class="btn primary">我知道了</button>
+      </div>
+    </div>
   </div>
 
   <script src="main.js"></script>
