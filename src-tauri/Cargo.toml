@@ -1,6 +1,6 @@
 [package]
 name = "photon-login-tauri"
-version = "0.2.0"
+version = "0.2.1"
 description = "PC WebView login capture & PICO sync"
 authors = ["PSPPort"]
 edition = "2021"
